@@ -33,7 +33,7 @@
 +        raw = json.loads(_LAN_RELAY_FILE.read_text(encoding="utf-8"))
 +    except FileNotFoundError:
 +        return None
-+    except (OSError, ValueError):
++    except OSError, ValueError:
 +        _LOGGER.warning("LAN relay setting is unreadable; relay stays off")
 +        return None
 +    try:
@@ -41,7 +41,7 @@
 +        port = int(raw["port"])
 +        path = str(raw["path"])
 +        allow = {str(item) for item in raw["allow"]}
-+    except (KeyError, TypeError, ValueError):
++    except KeyError, TypeError, ValueError:
 +        _LOGGER.warning("LAN relay setting is incomplete; relay stays off")
 +        return None
 +    if not (1024 <= port <= 65535) or len(path) < 32 or path.startswith("/") or not allow:
