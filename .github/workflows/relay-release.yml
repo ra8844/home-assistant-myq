@@ -1,0 +1,162 @@
+name: Relay release
+
+# Builds a patched MyQ release for HACS from the latest upstream release.
+# The fork's own files are only this workflow and relay/ (patch + REVISION).
+# On any failure (patch does not apply, tests fail) no release is published and
+# an issue is opened, so HACS keeps offering the last good build.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (empty = latest release), e.g. v0.2.27"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: relay-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: bvdcode/home-assistant-myq
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the fork (patch and REVISION)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Pick the upstream tag and the fork tag
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag="$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)"
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Unexpected upstream tag shape" >&2
+            exit 1
+          fi
+          revision="$(tr -d '[:space:]' < fork/relay/REVISION)"
+          if ! printf '%s' "$revision" | grep -Eq '^[0-9]+$'; then
+            echo "relay/REVISION must be a whole number" >&2
+            exit 1
+          fi
+          version="${tag#v}.${revision}"
+          if gh release view "v${version}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Release v${version} already exists; nothing to do."
+          else
+            {
+              echo "build=true"
+              echo "upstream_tag=${tag}"
+              echo "version=${version}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the upstream tag
+        if: steps.pick.outputs.build == 'true'
+        run: >-
+          git clone --quiet --depth 1
+          --branch "${{ steps.pick.outputs.upstream_tag }}"
+          "https://github.com/${UPSTREAM}.git" upstream
+
+      - name: Apply the relay patch
+        if: steps.pick.outputs.build == 'true'
+        working-directory: upstream/custom_components/myq
+        run: |
+          set -euo pipefail
+          patch -p1 --dry-run < "$GITHUB_WORKSPACE/fork/relay/myq_lan_relay.patch"
+          patch -p1 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/fork/relay/myq_lan_relay.patch"
+          grep -q _LAN_RELAY_FILE tend_stream.py
+          grep -q _LAN_RELAY_FILE camera.py
+
+      - name: Set up Python
+        if: steps.pick.outputs.build == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: upstream/requirements_test.txt
+
+      - name: Bundle pinned libraries
+        if: steps.pick.outputs.build == 'true'
+        working-directory: upstream
+        run: python scripts/bundle_libraries.py
+
+      - name: Install test dependencies and run tests
+        if: steps.pick.outputs.build == 'true'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements_test.txt
+          python -m compileall -q custom_components/myq
+          pytest -q
+
+      - name: Set the fork version in manifest.json
+        if: steps.pick.outputs.build == 'true'
+        working-directory: upstream
+        env:
+          RELEASE_VERSION: ${{ steps.pick.outputs.version }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("custom_components/myq/manifest.json")
+          manifest = json.loads(path.read_text())
+          manifest["version"] = os.environ["RELEASE_VERSION"]
+          path.write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+
+      - name: Package the integration
+        if: steps.pick.outputs.build == 'true'
+        working-directory: upstream/custom_components/myq
+        run: >-
+          zip -r "$GITHUB_WORKSPACE/myq.zip" .
+          -x "*/__pycache__/*" "*.pyc" "*.pyo"
+
+      - name: Publish the release
+        if: steps.pick.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: v${{ steps.pick.outputs.version }}
+          UPSTREAM_TAG: ${{ steps.pick.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          MyQ ${UPSTREAM_TAG} with the LAN relay patch (relay/myq_lan_relay.patch).
+          Upstream release: https://github.com/${UPSTREAM}/releases/tag/${UPSTREAM_TAG}
+          EOF
+          gh release create "$RELEASE_TAG" myq.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "MyQ ${RELEASE_TAG#v} (relay)" \
+            --notes-file notes.md
+
+      - name: Open an issue when the build fails
+        if: failure() && steps.pick.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.pick.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          title="Relay build failed for ${UPSTREAM_TAG}"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq 'length')"
+          if [ "$existing" = "0" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The relay patch or tests failed on upstream ${UPSTREAM_TAG}. See the run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. No release was published, so HACS keeps the last good build."
+          fi

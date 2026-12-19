@@ -19,7 +19,7 @@ from .entity import myq_device_info
 from .keypad_preview import KeypadPreview
 from .runtime import MyQConfigEntry
 from .tend_protocol import TendCameraTarget
-from .tend_stream import TendLiveStream
+from .tend_stream import _LAN_RELAY_FILE, TendLiveStream
 
 SNAPSHOT_FRAME_INTERVAL = 30.0
 _KEYPAD_IDLE_SECONDS = 20
@@ -93,6 +93,27 @@ class MyQCameraEntity(CoordinatorEntity[MyQDataUpdateCoordinator], Camera):
             self.coordinator.keypad_diagnostics.async_set_snapshot_time(
                 self._camera_serial, self._preview.captured_at
             )
+        if _LAN_RELAY_FILE.exists():
+            task = self.hass.async_create_background_task(
+                self._async_start_lan_relay(), f"myq_lan_relay_{self._camera_serial}"
+            )
+
+            def _cancel_relay() -> None:
+                task.cancel()
+
+            self.async_on_remove(_cancel_relay)
+
+    async def _async_start_lan_relay(self) -> None:
+        """Open the optional LAN relay without waiting for a first viewer."""
+        delay = 10
+        while True:
+            try:
+                if await self.stream_source() is not None:
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 300)
 
     def _received_snapshot(self, frame: bytes) -> None:
         if self._preview is not None:
