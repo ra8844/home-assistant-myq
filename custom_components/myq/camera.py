@@ -97,7 +97,11 @@ class MyQCameraEntity(CoordinatorEntity[MyQDataUpdateCoordinator], Camera):
             task = self.hass.async_create_background_task(
                 self._async_start_lan_relay(), f"myq_lan_relay_{self._camera_serial}"
             )
-            self.async_on_remove(task.cancel)
+
+            def _cancel_relay() -> None:
+                task.cancel()
+
+            self.async_on_remove(_cancel_relay)
 
     async def _async_start_lan_relay(self) -> None:
         """Open the optional LAN relay without waiting for a first viewer."""
