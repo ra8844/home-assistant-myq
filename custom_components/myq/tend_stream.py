@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from time import monotonic
 
 from aiohttp import ClientError, web
@@ -20,6 +22,33 @@ _IDLE_SECONDS = 60
 _FRAME_TIMEOUT = 30
 _SHUTDOWN_TIMEOUT = 0.1
 _PREPARATION_RETRY_DELAY = 30.0
+# Optional LAN relay (off unless this file exists). Kept in .storage, which the
+# config repo ignores. Keys: bind (LAN address), port, path (secret, 32+ chars,
+# no leading slash), allow (list of client addresses that may connect).
+_LAN_RELAY_FILE = Path("/config/.storage/myq_lan_relay.json")
+
+
+def _read_lan_relay() -> dict | None:
+    """Return a validated LAN relay setting, or None when it is off or invalid."""
+    try:
+        raw = json.loads(_LAN_RELAY_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        _LOGGER.warning("LAN relay setting is unreadable; relay stays off")
+        return None
+    try:
+        bind = str(raw["bind"])
+        port = int(raw["port"])
+        path = str(raw["path"])
+        allow = {str(item) for item in raw["allow"]}
+    except (KeyError, TypeError, ValueError):
+        _LOGGER.warning("LAN relay setting is incomplete; relay stays off")
+        return None
+    if not (1024 <= port <= 65535) or len(path) < 32 or path.startswith("/") or not allow:
+        _LOGGER.warning("LAN relay setting is not valid; relay stays off")
+        return None
+    return {"bind": bind, "port": port, "path": "/" + path, "allow": allow}
 
 
 def _nals(data: bytes) -> list[tuple[int, bytes]]:
@@ -96,6 +125,8 @@ class TendLiveStream:
         self._lan_only = lan_only
         self._token_supplier = token_supplier
         self._runner: web.AppRunner | None = None
+        self._lan_runner: web.AppRunner | None = None
+        self._lan_allow: set[str] = set()
         self._url: str | None = None
         self._server_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
@@ -137,7 +168,39 @@ class TendLiveStream:
                 finally:
                     if self._url is None:
                         await runner.cleanup()
+            await self._start_lan_relay()
             return self._url
+
+    async def _start_lan_relay(self) -> None:
+        """Optionally serve the same video on one LAN port for allowed clients."""
+        if self._lan_runner is not None:
+            return
+        setting = await asyncio.get_running_loop().run_in_executor(None, _read_lan_relay)
+        if setting is None:
+            return
+        app = web.Application()
+        app.router.add_get(setting["path"], self._handle_lan_client)
+        runner = web.AppRunner(
+            app,
+            access_log=None,
+            handler_cancellation=True,
+            shutdown_timeout=_SHUTDOWN_TIMEOUT,
+        )
+        try:
+            await runner.setup()
+            await web.TCPSite(runner, setting["bind"], setting["port"]).start()
+        except OSError as error:
+            _LOGGER.warning("LAN relay could not start: %s", type(error).__name__)
+            await runner.cleanup()
+            return
+        self._lan_runner = runner
+        self._lan_allow = setting["allow"]
+        _LOGGER.info("LAN relay listening on port %s", setting["port"])
+
+    async def _handle_lan_client(self, request: web.Request) -> web.StreamResponse:
+        if request.remote not in self._lan_allow:
+            raise web.HTTPForbidden()
+        return await self._handle_client(request)
 
     def _report(self, event: str, value: str | int | float | None = None) -> None:
         if self._on_diagnostic is not None:
@@ -360,6 +423,9 @@ class TendLiveStream:
         self._on_frame(b"")
         try:
             async with self._server_lock:
+                if self._lan_runner is not None:
+                    await self._lan_runner.cleanup()
+                    self._lan_runner = None
                 if self._runner is not None:
                     await self._runner.cleanup()
                     self._runner = None
