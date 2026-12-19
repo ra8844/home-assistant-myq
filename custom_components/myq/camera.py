@@ -106,7 +106,7 @@ class MyQCameraEntity(CoordinatorEntity[MyQDataUpdateCoordinator], Camera):
             try:
                 if await self.stream_source() is not None:
                     return
-            except Exception:  # noqa: BLE001 - the relay is optional
+            except Exception:
                 pass
             await asyncio.sleep(delay)
             delay = min(delay * 2, 300)
