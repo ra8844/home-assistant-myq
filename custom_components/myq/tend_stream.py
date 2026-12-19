@@ -10,7 +10,7 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import TypedDict
 
 from aiohttp import ClientError, web
 
@@ -29,7 +29,14 @@ _PREPARATION_RETRY_DELAY = 30.0
 _LAN_RELAY_FILE = Path("/config/.storage/myq_lan_relay.json")
 
 
-def _read_lan_relay() -> dict[str, Any] | None:
+class _LanRelaySetting(TypedDict):
+    bind: str
+    port: int
+    path: str
+    allow: set[str]
+
+
+def _read_lan_relay() -> _LanRelaySetting | None:
     """Return a validated LAN relay setting, or None when it is off or invalid."""
     try:
         raw = json.loads(_LAN_RELAY_FILE.read_text(encoding="utf-8"))
