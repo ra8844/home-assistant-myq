@@ -2,8 +2,9 @@ name: Relay release
 
 # Builds a patched MyQ release for HACS from the latest upstream release.
 # The fork's own files are only this workflow and relay/ (patch + REVISION).
-# On any failure (patch does not apply, tests fail) no release is published and
-# an issue is opened, so HACS keeps offering the last good build.
+# On any failure (patch does not apply, tests fail, the upstream lookup fails) no
+# release is published and an issue is opened, so HACS keeps offering the last good
+# build. The issue is the alert: look at this repo's Issues tab if HACS shows no update.
 
 on:
   schedule:
@@ -147,11 +148,11 @@ jobs:
             --title "MyQ ${RELEASE_TAG#v} (relay)" \
             --notes-file notes.md
 
-      - name: Open an issue when the build fails
-        if: failure() && steps.pick.outputs.build == 'true'
+      - name: Open an issue when the run fails
+        if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-          UPSTREAM_TAG: ${{ steps.pick.outputs.upstream_tag }}
+          UPSTREAM_TAG: ${{ steps.pick.outputs.upstream_tag || inputs.tag || 'the latest upstream release' }}
         run: |
           set -euo pipefail
           title="Relay build failed for ${UPSTREAM_TAG}"
