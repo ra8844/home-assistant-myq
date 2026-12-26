@@ -1,10 +1,11 @@
 name: Relay release
 
-# Builds a patched MyQ release for HACS from the latest upstream release.
-# The fork's own files are only this workflow and relay/ (patch + REVISION).
-# On any failure (patch does not apply, tests fail, the upstream lookup fails) no
-# release is published and an issue is opened, so HACS keeps offering the last good
-# build. The issue is the alert: look at this repo's Issues tab if HACS shows no update.
+# Builds a MyQ release with the LAN relay for HACS from the latest upstream release.
+# The fork's own files are only this workflow and relay/.
+# On any failure (the relay cannot be installed, tests fail, the upstream lookup
+# fails) no release is published and an issue is opened, so HACS keeps offering the
+# last good build. A pull request that changes relay/ runs everything except the
+# release.
 
 on:
   schedule:
@@ -12,16 +13,25 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Upstream tag to build (empty = latest release), e.g. v0.2.27"
+        description: "Upstream tag to build (empty = latest release), e.g. v0.2.34"
         required: false
         default: ""
+      publish:
+        description: "Publish the release (off = test only)"
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - "relay/**"
+      - ".github/workflows/relay-release.yml"
 
 permissions:
+  actions: write
   contents: write
   issues: write
 
 concurrency:
-  group: relay-release
+  group: relay-release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -31,10 +41,20 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the fork (patch and REVISION)
+      # GitHub stops schedules in a public repo after 60 days without activity.
+      - name: Keep the schedule enabled
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/relay-release.yml/enable"
+
+      - name: Check out the fork (relay and REVISION)
         uses: actions/checkout@v4
         with:
           path: fork
+          # This job runs upstream code: keep the token out of fork/.git/config.
+          persist-credentials: false
 
       - name: Pick the upstream tag and the fork tag
         id: pick
@@ -57,7 +77,8 @@ jobs:
             exit 1
           fi
           version="${tag#v}.${revision}"
-          if gh release view "v${version}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] &&
+            gh release view "v${version}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "build=false" >> "$GITHUB_OUTPUT"
             echo "Release v${version} already exists; nothing to do."
           else
@@ -75,15 +96,9 @@ jobs:
           --branch "${{ steps.pick.outputs.upstream_tag }}"
           "https://github.com/${UPSTREAM}.git" upstream
 
-      - name: Apply the relay patch
+      - name: Add the LAN relay
         if: steps.pick.outputs.build == 'true'
-        working-directory: upstream/custom_components/myq
-        run: |
-          set -euo pipefail
-          patch -p1 --dry-run < "$GITHUB_WORKSPACE/fork/relay/myq_lan_relay.patch"
-          patch -p1 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/fork/relay/myq_lan_relay.patch"
-          grep -q _LAN_RELAY_FILE tend_stream.py
-          grep -q _LAN_RELAY_FILE camera.py
+        run: python3 -I fork/relay/install.py upstream
 
       - name: Set up Python
         if: steps.pick.outputs.build == 'true'
@@ -96,7 +111,8 @@ jobs:
       - name: Bundle pinned libraries
         if: steps.pick.outputs.build == 'true'
         working-directory: upstream
-        run: python scripts/bundle_libraries.py
+        run: |
+          if [ -f scripts/bundle_libraries.py ]; then python scripts/bundle_libraries.py; fi
 
       - name: Install test dependencies and run tests
         if: steps.pick.outputs.build == 'true'
@@ -132,7 +148,9 @@ jobs:
           -x "*/__pycache__/*" "*.pyc" "*.pyo"
 
       - name: Publish the release
-        if: steps.pick.outputs.build == 'true'
+        if: >-
+          steps.pick.outputs.build == 'true' && github.event_name != 'pull_request'
+          && (github.event_name != 'workflow_dispatch' || inputs.publish)
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: v${{ steps.pick.outputs.version }}
@@ -140,7 +158,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > notes.md <<EOF
-          MyQ ${UPSTREAM_TAG} with the LAN relay patch (relay/myq_lan_relay.patch).
+          MyQ ${UPSTREAM_TAG} with the LAN relay (relay/lan_relay.py).
           Upstream release: https://github.com/${UPSTREAM}/releases/tag/${UPSTREAM_TAG}
           EOF
           gh release create "$RELEASE_TAG" myq.zip \
@@ -148,16 +166,32 @@ jobs:
             --title "MyQ ${RELEASE_TAG#v} (relay)" \
             --notes-file notes.md
 
-      - name: Open an issue when the run fails
-        if: failure()
+      - name: Open one issue when a run fails
+        if: failure() && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ steps.pick.outputs.upstream_tag || inputs.tag || 'the latest upstream release' }}
         run: |
           set -euo pipefail
-          title="Relay build failed for ${UPSTREAM_TAG}"
-          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq 'length')"
-          if [ "$existing" = "0" ]; then
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
-              --body "The relay patch or tests failed on upstream ${UPSTREAM_TAG}. See the run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. No release was published, so HACS keeps the last good build."
+          title="Relay release failing"
+          body="Failed on upstream ${UPSTREAM_TAG}: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. No release was published, so HACS keeps the last good build."
+          number="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')"
+          if [ -z "$number" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          else
+            gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
           fi
+
+      - name: Close the failure issue after a good run
+        if: >-
+          success() && github.event_name != 'pull_request'
+          && (github.event_name != 'workflow_dispatch' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search '"Relay release failing" in:title' --json number --jq '.[].number' |
+            while read -r number; do
+              gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "Run ${GITHUB_RUN_ID} succeeded."
+            done
